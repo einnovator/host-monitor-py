@@ -38,3 +38,19 @@ def test_linux_cgroup_limits_are_distinct_from_host_memory(monkeypatch):
     assert limits["memory_percent"] == 50.0
     assert limits["cpu_limit_cores"] == 1.5
     assert limits["pids_current"] == 5
+
+
+def test_snapshot_survives_unavailable_windows_performance_counters(monkeypatch):
+    def disabled():
+        raise RuntimeError("PdhAddEnglishCounterW failed")
+
+    monkeypatch.setattr(collector.psutil, "swap_memory", disabled)
+    monkeypatch.setattr(collector.psutil, "cpu_freq", disabled)
+    monkeypatch.setattr(collector.psutil, "disk_io_counters", lambda **kwargs: disabled())
+    monkeypatch.setattr(collector.psutil, "net_io_counters", lambda **kwargs: disabled())
+    result = Monitor().snapshot(processes=False)
+    assert result["swap"] == {}
+    assert result["cpu"]["frequency_mhz"] is None
+    assert result["memory"]["total_bytes"] > 0
+    assert result["disk_io"] == []
+    assert result["network"] == []

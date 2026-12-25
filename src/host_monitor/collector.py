@@ -137,6 +137,14 @@ def _rates(current: dict[str, Any], previous: dict[str, Any], elapsed: float, na
             for name in names if hasattr(current, name) and hasattr(previous, name)}
 
 
+def _optional_counter(read, default):
+    # Windows hosts can have WMI or PDH disabled while the rest of psutil works.
+    try:
+        return read()
+    except (OSError, RuntimeError):
+        return default
+
+
 class Monitor:
     """Retain counter baselines so disk and network throughput are meaningful."""
 
@@ -145,19 +153,20 @@ class Monitor:
         self._disk: dict[str, Any] = {}
         self._network: dict[str, Any] = {}
         self._gpu_static: list[dict[str, Any]] | None = None
-        psutil.cpu_percent(interval=None)
-        psutil.cpu_percent(interval=None, percpu=True)
+        _optional_counter(lambda: psutil.cpu_percent(interval=None), 0)
+        _optional_counter(lambda: psutil.cpu_percent(interval=None, percpu=True), [])
 
     def snapshot(self, *, processes: bool = True, hardware: bool = False, gpu: bool = False,
                  limit: int = 50, environment_hint: str | None = None) -> dict[str, Any]:
         now = time.monotonic()
         elapsed = now - self._at if self._at is not None else 0
         memory = psutil.virtual_memory()
-        swap = psutil.swap_memory()
-        frequency = psutil.cpu_freq()
-        cpu = {"percent": psutil.cpu_percent(interval=None),
-               "per_core_percent": psutil.cpu_percent(interval=None, percpu=True),
-               "logical_count": psutil.cpu_count(), "physical_count": psutil.cpu_count(logical=False),
+        swap = _optional_counter(psutil.swap_memory, None)
+        frequency = _optional_counter(psutil.cpu_freq, None)
+        cpu = {"percent": _optional_counter(lambda: psutil.cpu_percent(interval=None), None),
+               "per_core_percent": _optional_counter(lambda: psutil.cpu_percent(interval=None, percpu=True), []),
+               "logical_count": _optional_counter(psutil.cpu_count, None),
+               "physical_count": _optional_counter(lambda: psutil.cpu_count(logical=False), None),
                "frequency_mhz": frequency.current if frequency else None}
         if hasattr(os, "getloadavg"):
             try:
@@ -165,7 +174,7 @@ class Monitor:
             except OSError:
                 pass
         disks = []
-        for partition in psutil.disk_partitions(all=False):
+        for partition in _optional_counter(lambda: psutil.disk_partitions(all=False), []):
             try:
                 usage = psutil.disk_usage(partition.mountpoint)
                 disks.append({"device": partition.device, "mount": partition.mountpoint,
@@ -173,13 +182,13 @@ class Monitor:
                               "used_bytes": usage.used, "free_bytes": usage.free, "percent": usage.percent})
             except (OSError, PermissionError):
                 continue
-        disk_counters = psutil.disk_io_counters(perdisk=True) or {}
+        disk_counters = _optional_counter(lambda: psutil.disk_io_counters(perdisk=True), {}) or {}
         disk_io = [{"name": name, "read_bytes": row.read_bytes, "write_bytes": row.write_bytes,
                     "read_count": row.read_count, "write_count": row.write_count,
                     **_rates(row, self._disk.get(name), elapsed,
                              ("read_bytes", "write_bytes", "read_count", "write_count"))}
                    for name, row in disk_counters.items()]
-        network_counters = psutil.net_io_counters(pernic=True) or {}
+        network_counters = _optional_counter(lambda: psutil.net_io_counters(pernic=True), {}) or {}
         network = [{"name": name, "bytes_sent": row.bytes_sent, "bytes_recv": row.bytes_recv,
                     "packets_sent": row.packets_sent, "packets_recv": row.packets_recv,
                     **_rates(row, self._network.get(name), elapsed, ("bytes_sent", "bytes_recv"))}
@@ -188,16 +197,17 @@ class Monitor:
         environment = detect_environment()
         if environment_hint:
             environment["hint"] = environment_hint
+        boot_time = _optional_counter(psutil.boot_time, None)
         result: dict[str, Any] = {
             "version": 1, "timestamp": datetime.now(timezone.utc).isoformat(),
             "host": {"name": socket.gethostname(), "platform": platform.platform(),
                      "machine": platform.machine(), "python": platform.python_version(),
-                     "boot_time": datetime.fromtimestamp(psutil.boot_time(), timezone.utc).isoformat(),
-                     "uptime_seconds": max(0, round(time.time() - psutil.boot_time()))},
+                     "boot_time": datetime.fromtimestamp(boot_time, timezone.utc).isoformat() if boot_time else None,
+                     "uptime_seconds": max(0, round(time.time() - boot_time)) if boot_time else None},
             "environment": environment, "cpu": cpu,
             "memory": {"total_bytes": memory.total, "available_bytes": memory.available,
                        "used_bytes": memory.used, "percent": memory.percent},
-            "swap": {"total_bytes": swap.total, "used_bytes": swap.used, "percent": swap.percent},
+            "swap": {"total_bytes": swap.total, "used_bytes": swap.used, "percent": swap.percent} if swap else {},
             "disks": disks, "disk_io": disk_io, "network": network, "cgroup": _cgroup(),
         }
         if processes:
